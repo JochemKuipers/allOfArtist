@@ -350,6 +350,144 @@ type ArtistAlbum = {
         void makePlaylist_getTracks(uris);
     }
 
+    // Spotify removed this from GraphQL.Definitions in newer clients.
+    // Same persisted-query hash used by Spicetify's new-releases custom app.
+    const QUERY_ARTIST_DISCOGRAPHY_ALL = {
+        name: "queryArtistDiscographyAll",
+        operation: "query",
+        sha256Hash: "9380995a9d4663cbcb5113fef3c6aabf70ae6d407ba61793fd01e2a1dd6929b0",
+        value: null,
+    };
+
+    type DiscographyQuerySource = {
+        label: string;
+        definition: unknown;
+        itemsPath: "all" | "albums" | "singles" | "compilations";
+    };
+
+    function resolveDiscographyQueries(): DiscographyQuerySource[] {
+        const defs = GraphQL.Definitions as Record<string, unknown>;
+        const sources: DiscographyQuerySource[] = [
+            {
+                label: "queryArtistDiscographyAll",
+                definition: defs.queryArtistDiscographyAll ?? QUERY_ARTIST_DISCOGRAPHY_ALL,
+                itemsPath: "all",
+            },
+            {
+                label: "queryArtistDiscographyAlbums",
+                definition: defs.queryArtistDiscographyAlbums,
+                itemsPath: "albums",
+            },
+            {
+                label: "queryArtistDiscographySingles",
+                definition: defs.queryArtistDiscographySingles,
+                itemsPath: "singles",
+            },
+            {
+                label: "queryArtistDiscographyCompilations",
+                definition: defs.queryArtistDiscographyCompilations,
+                itemsPath: "compilations",
+            },
+        ];
+
+        return sources.filter((source) => !!source.definition);
+    }
+
+    function extractDiscographyItems(
+        response: any,
+        itemsPath: DiscographyQuerySource["itemsPath"],
+    ): any[] {
+        const discography =
+            response?.data?.artistUnion?.discography ??
+            response?.artistUnion?.discography ??
+            null;
+
+        return discography?.[itemsPath]?.items ?? [];
+    }
+
+    function collectReleasesFromItems(
+        items: any[],
+        seenAlbumIds: Set<string>,
+        discog: ArtistAlbum[],
+    ): void {
+        for (const item of items) {
+            const releases = item.releases?.items || [];
+            for (const release of releases) {
+                if (!release?.id || seenAlbumIds.has(release.id)) {
+                    continue;
+                }
+                discog.push({
+                    id: release.id,
+                    name: release.name,
+                    date:
+                        release.date?.isoString ||
+                        release.date?.year?.toString() ||
+                        "",
+                    albumType: String(release.type || "album").toLowerCase(),
+                });
+                seenAlbumIds.add(release.id);
+            }
+        }
+    }
+
+    async function fetchDiscographyWithQuery(
+        artistId: string,
+        source: DiscographyQuerySource,
+        seenAlbumIds: Set<string>,
+        discog: ArtistAlbum[],
+    ): Promise<boolean> {
+        let offset = 0;
+        let hasNextPage = true;
+        let fetchedAny = false;
+        const limit = 50;
+
+        console.log("[AllOfArtist][DEBUG] Using discography query:", {
+            label: source.label,
+            itemsPath: source.itemsPath,
+            definition: source.definition,
+        });
+
+        while (hasNextPage) {
+            console.log(
+                "[AllOfArtist][DEBUG] Requesting artist discography page",
+                { artistId, offset, limit, query: source.label },
+            );
+
+            const response: any = await GraphQL.Request(source.definition as any, {
+                uri: `spotify:artist:${artistId}`,
+                offset,
+                limit,
+            });
+
+            if (response?.errors?.length) {
+                console.error(
+                    "[AllOfArtist][ERROR] GraphQL artist discography errors:",
+                    response.errors,
+                );
+                throw new Error(
+                    response.errors[0]?.message ?? "GraphQL discography errors",
+                );
+            }
+
+            console.log(
+                "[AllOfArtist][DEBUG] Artist discography raw response:",
+                response,
+            );
+
+            const items = extractDiscographyItems(response, source.itemsPath);
+            if (!items || items.length === 0) break;
+
+            const before = discog.length;
+            collectReleasesFromItems(items, seenAlbumIds, discog);
+            fetchedAny = fetchedAny || discog.length > before;
+
+            offset += limit;
+            hasNextPage = items.length === limit;
+        }
+
+        return fetchedAny;
+    }
+
     async function getArtistDiscography(artistId: string): Promise<ArtistAlbum[]> {
         console.log(
             "[AllOfArtist][DEBUG] getArtistDiscography called for artistId:",
@@ -358,64 +496,43 @@ type ArtistAlbum = {
 
         const discog: ArtistAlbum[] = [];
         const seenAlbumIds = new Set<string>();
-        let offset = 0;
-        let hasNextPage = true;
-        const artistAlbumQuery = GraphQL.Definitions.queryArtistDiscographyAll;
-        console.log(
-            "[AllOfArtist][DEBUG] queryArtistDiscographyAll definition:",
-            artistAlbumQuery,
-        );
+        const sources = resolveDiscographyQueries();
+        const allSource = sources.find((s) => s.itemsPath === "all");
+        const typedSources = sources.filter((s) => s.itemsPath !== "all");
 
-        while (hasNextPage) {
+        let usedAllQuery = false;
+        if (allSource) {
             try {
-                console.log(
-                    "[AllOfArtist][DEBUG] Requesting artist discography page",
-                    { artistId, offset, limit: 50 },
+                usedAllQuery = await fetchDiscographyWithQuery(
+                    artistId,
+                    allSource,
+                    seenAlbumIds,
+                    discog,
                 );
-
-                const response: any = await GraphQL.Request(artistAlbumQuery, {
-                    uri: `spotify:artist:${artistId}`,
-                    offset,
-                    limit: 50,
-                });
-
-                console.log(
-                    "[AllOfArtist][DEBUG] Artist discography raw response:",
-                    response,
-                );
-
-                const items =
-                    response?.data?.artistUnion?.discography?.all?.items ??
-                    response?.artistUnion?.discography?.all?.items ??
-                    [];
-
-                if (!items || items.length === 0) break;
-
-                for (const item of items) {
-                    const releases = item.releases?.items || [];
-                    for (const release of releases) {
-                        if (!release?.id || seenAlbumIds.has(release.id)) {
-                            continue;
-                        }
-                        discog.push({
-                            id: release.id,
-                            name: release.name,
-                            date:
-                                release.date?.isoString ||
-                                release.date?.year?.toString() ||
-                                "",
-                            albumType: release.type || "album",
-                        });
-                        seenAlbumIds.add(release.id);
-                    }
-                }
-
-                offset += 50;
-                hasNextPage = items.length === 50;
             } catch (error) {
-                // Fallback to current partial discography if GraphQL fails
-                console.error("[AllOfArtist][ERROR] GraphQL artist discography failed:", error);
-                break;
+                console.error(
+                    `[AllOfArtist][ERROR] GraphQL artist discography failed (${allSource.label}):`,
+                    error,
+                );
+            }
+        }
+
+        // Typed queries only when the combined "all" query is unavailable/empty/broken.
+        if (!usedAllQuery) {
+            for (const source of typedSources) {
+                try {
+                    await fetchDiscographyWithQuery(
+                        artistId,
+                        source,
+                        seenAlbumIds,
+                        discog,
+                    );
+                } catch (error) {
+                    console.error(
+                        `[AllOfArtist][ERROR] GraphQL artist discography failed (${source.label}):`,
+                        error,
+                    );
+                }
             }
         }
 
